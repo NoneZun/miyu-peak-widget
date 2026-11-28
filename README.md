@@ -1,5 +1,7 @@
 # 峰谷时段
 
+> 代码由 AI 生成，需求与验证由 Zun 完成。
+
 [English](README.en.md) | 简体中文
 
 Miyu 的界面块：显示 DeepSeek 现在是高峰还是空闲、下一次换挡在什么时候，以及**本会话用了多少 token、花了多少钱**。
@@ -60,7 +62,3 @@ miyu pkg install peak-widget
 ## 许可证
 
 MIT。
-
----
-
-代码由 AI 生成，需求与验证由 Zun 完成。

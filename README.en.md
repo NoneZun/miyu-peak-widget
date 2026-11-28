@@ -1,5 +1,7 @@
 # Peak hours
 
+> The code was written by AI; the requirements and the verification are Zun's.
+
 A Miyu widget: shows whether DeepSeek is in the peak or off-peak window, when the next switch is, and **how many tokens this session used and what it cost**.
 
 English | [简体中文](README.md)
@@ -58,7 +60,3 @@ A widget can go in four places: the home screen, the sidebar, the status bar, or
 ## License
 
 MIT.
-
----
-
-The code was written by AI; the requirements and the verification are Zun's.
