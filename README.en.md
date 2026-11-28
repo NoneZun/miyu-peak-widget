@@ -58,3 +58,7 @@ A widget can go in four places: the home screen, the sidebar, the status bar, or
 ## License
 
 MIT.
+
+---
+
+The code was written by AI; the requirements and the verification are Zun's.

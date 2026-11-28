@@ -60,3 +60,7 @@ miyu pkg install peak-widget
 ## 许可证
 
 MIT。
+
+---
+
+代码由 AI 生成，需求与验证由 Zun 完成。
