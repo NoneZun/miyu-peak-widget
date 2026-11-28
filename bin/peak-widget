@@ -276,13 +276,23 @@ def push_throttled():
 
 
 def switch_at():
-    """下一次换挡的时刻（北京时间）：今天的只写时分，明天写「明天」，再远才带日期。"""
+    """下一次换挡的时刻（北京时间）：交回「还有几天」和「几点几分」，写法按语言来。"""
     tz = datetime.timezone(datetime.timedelta(hours=8))
     now = datetime.datetime.now(tz)
     at = next_switch(now)
-    days = (at.date() - now.date()).days
-    word = {0: "", 1: "明天 ", 2: "后天 "}.get(days, at.strftime("%m-%d "))
-    return word + at.strftime("%H:%M")
+    return (at.date() - now.date()).days, at.strftime("%H:%M"), at.strftime("%m-%d")
+
+
+def day_word(days, hhmm, date, lang):
+    """换挡那一刻怎么说：今天只有时分，明天、后天带个词，再远带日期。"""
+    if days == 0:
+        return hhmm
+    if lang == "zh":
+        return ({1: "明天 ", 2: "后天 "}.get(days) or "") + hhmm if days <= 2 else date + " " + hhmm
+    if lang == "ja":
+        return ({1: "明日 ", 2: "明後日 "}.get(days) or "") + hhmm if days <= 2 else date + " " + hhmm
+    word = {1: "tomorrow ", 2: "in two days "}.get(days)
+    return (word or date + " ") + hhmm
 
 
 def tr(zh, en, ja):
@@ -296,14 +306,16 @@ def push():
     peak = is_peak(now)
     left = max(0, int((next_switch(now) - now).total_seconds() // 60))
     hours, minutes_left = left // 60, left % 60
+    days, hhmm, date = switch_at()
     items = [
         {"label": tr("时段", "Window", "時間帯"),
          "value": tr("峰段", "Peak", "ピーク") if peak else tr("谷段", "Off-peak", "オフピーク"),
          "tone": "warn" if peak else "good"},
         {"label": tr("换挡", "Switch", "切り替え"),
-         "value": tr(f"{hours}时{minutes_left:02d}分 · {switch_at()}",
-                     f"{hours}h {minutes_left:02d}m · {switch_at()}",
-                     f"{hours}時間{minutes_left:02d}分 · {switch_at()}")},
+         "value": tr(
+             f"{hours}时{minutes_left:02d}分 · {day_word(days, hhmm, date, 'zh')}",
+             f"{hours}h {minutes_left:02d}m · {day_word(days, hhmm, date, 'en')}",
+             f"{hours}時間{minutes_left:02d}分 · {day_word(days, hhmm, date, 'ja')}")},
         {"label": tr("本会话", "Session", "この会話"), "value": f"{human(state['tokens'])} tok"},
         {"label": tr("花费", "Cost", "費用"), "value": money_word(state["cost"]),
          "tone": "normal" if state["priced"] else "dim"},
