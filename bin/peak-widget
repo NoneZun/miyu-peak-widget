@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+# 底栏/侧边栏的峰谷时段，外加本会话的用量和按峰谷算出来的花费（2026-11-29 加）。
+# 花费不读核心的库，靠订阅会话事件里的 model.called 自己乘：北京时间工作日 9-12、14-18 是高峰，
+# 其余时间、周末全天空闲。价目表内置，官方改价要改这里（或者等它被写进配置）。
+import datetime
+import json
+import os
+import sys
+import threading
+import time
+
+WIDGET = "peak"
+DAY = 86_400
+EVERY = 30
+
+# 每百万 token 的人民币价：(未命中输入, 输出, 缓存命中)。峰、闲两套。
+# 兜底的价，抓官方定价页抓到了就换掉（每六小时一次）。
+PRICES = {
+    "deepseek-flash": {"peak": (2.0, 8.0, 0.04), "off": (1.0, 4.0, 0.02)},
+    "deepseek-v4-pro": {"peak": (9.0, 27.0, 0.30), "off": (4.5, 13.5, 0.15)},
+}
+URL = "https://api-docs.deepseek.com/zh-cn/quick_start/pricing"
+FETCH_EVERY = 6 * 3600
+
+watched = threading.Event()
+lock = threading.Lock()
+state = {
+    "request": 0,
+    "session": None,
+    "seq": 0,
+    "tokens": 0,
+    "cost": 0.0,
+    "priced": True,
+    "label": "",
+    "recent": [],
+    "turn": None,
+    "turn_tokens": 0,
+    "turn_cost": 0.0,
+    "turn_at": "",
+    "spoken": "",
+}
+
+
+def send(message):
+    try:
+        with lock:
+            sys.stdout.write(json.dumps(message, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+    except (BrokenPipeError, ValueError):
+        # 核心那头断了：别留个半死的进程，退出让核心重新拉起
+        os._exit(0)
+
+
+def request(method, params):
+    state["request"] += 1
+    send({"jsonrpc": "2.0", "id": f"r{state['request']}", "method": method, "params": params})
+
+
+def boundary(weekday, minutes):
+    if 1 <= weekday <= 5:
+        for turn in (9 * 60, 12 * 60, 14 * 60, 18 * 60):
+            if minutes < turn:
+                return turn - minutes
+    days, weekday = 1, (weekday + 1) % 7
+    while not 1 <= weekday <= 5:
+        days, weekday = days + 1, (weekday + 1) % 7
+    return days * 1440 + 9 * 60 - minutes
+
+
+def peak_at(moment):
+    """一个时刻是不是高峰，顺便给出从现在到下一次换档还有多久（分钟）。"""
+    if moment is None:
+        moment = datetime.datetime.now(datetime.timezone.utc)
+    elif isinstance(moment, str):
+        try:
+            moment = datetime.datetime.strptime(moment[:19], "%Y-%m-%dT%H:%M:%S")
+            moment = moment.replace(tzinfo=datetime.timezone.utc)
+        except ValueError:
+            moment = datetime.datetime.now(datetime.timezone.utc)
+    local = moment.astimezone(datetime.timezone(datetime.timedelta(hours=8)))
+    minutes = local.hour * 60 + local.minute
+    weekday = (local.isoweekday()) % 7
+    peak = weekday in (1, 2, 3, 4, 5) and (9 * 60 <= minutes < 12 * 60 or 14 * 60 <= minutes < 18 * 60)
+    return peak, minutes, weekday
+
+
+def rates_for(model):
+    name = (model or "").rsplit("/", 1)[-1].lower()
+    for key, table in PRICES.items():
+        if key in name:
+            return table
+    if "flash" in name:
+        return PRICES["deepseek-flash"]
+    if "pro" in name:
+        return PRICES["deepseek-v4-pro"]
+    return None
+
+
+def cost_of(at, model, usage):
+    """一次调用的 token 数和花费；价目表里没有这个模型时给出 None。"""
+    tokens = sum(int(usage.get(k) or 0) for k in ("uncached", "cache_read", "cache_write", "output"))
+    table = rates_for(model)
+    if table is None:
+        return tokens, None
+    peak, _, _ = peak_at(at)
+    inp, out, cache = table["peak" if peak else "off"]
+    money = (
+        int(usage.get("uncached") or 0) * inp
+        + int(usage.get("cache_write") or 0) * inp
+        + int(usage.get("cache_read") or 0) * cache
+        + int(usage.get("output") or 0) * out
+    ) / 1_000_000
+    return tokens, money
+
+
+def fetch_prices():
+    """抓官方定价页，换掉 deepseek-flash 那一档；抓不到就留着原来的。"""
+    import re
+    import urllib.request
+
+    try:
+        req = urllib.request.Request(URL, headers={"User-Agent": "miyu-peak-widget/1"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            html = resp.read().decode("utf-8", "replace")
+    except Exception as err:  # noqa: BLE001
+        print(f"fetch: {err!r}", file=sys.stderr, flush=True)
+        return
+    def text(part):
+        return " ".join(re.sub(r"<[^>]+>", " ", part).replace("&nbsp;", " ").split())
+
+    got = {"peak": {}, "off_peak": {}}
+    last = None
+    for row in re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.S):
+        cells = [text(c) for c in re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)]
+        try:
+            at = next(i for i, x in enumerate(cells) if x in ("空闲时段", "高峰时段"))
+        except StopIteration:
+            continue
+        if at >= 1:
+            name = None
+            if "缓存命中" in cells[at - 1] and "未命中" not in cells[at - 1]:
+                name = "cache_read"
+            elif "未命中" in cells[at - 1]:
+                name = "input"
+            elif "输出" in cells[at - 1]:
+                name = "output"
+            if name:
+                last = name
+        if last is None or len(cells) <= at + 1:
+            continue
+        digits = "".join(c for c in cells[at + 1] if c.isdigit() or c == ".")
+        if not digits:
+            continue
+        slot = "peak" if cells[at] == "高峰时段" else "off_peak"
+        try:
+            got[slot][last] = float(digits)
+        except ValueError:
+            continue
+    for slot in ("peak", "off_peak"):
+        if not all(k in got[slot] for k in ("input", "output", "cache_read")):
+            print(f"fetch: {slot} 缺项，留着原来的价", file=sys.stderr, flush=True)
+            return
+    PRICES["deepseek-flash"] = {
+        "peak": (got["peak"]["input"], got["peak"]["output"], got["peak"]["cache_read"]),
+        "off": (got["off_peak"]["input"], got["off_peak"]["output"], got["off_peak"]["cache_read"]),
+    }
+    print(f"prices: {PRICES['deepseek-flash']}", file=sys.stderr, flush=True)
+
+
+def human(n):
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}k"
+    return str(n)
+
+
+def money_word(amount):
+    return f"¥{amount:.4f}" if amount < 1 else f"¥{amount:.2f}"
+
+
+def finish_turn():
+    """一轮收尾：把这一轮合起来放进最近几次里。"""
+    if not state["turn_tokens"] and not state["turn_cost"]:
+        state["turn"] = None
+        return
+    state["recent"].insert(0, {
+        "at": state["turn_at"],
+        "tokens": state["turn_tokens"],
+        "money": state["turn_cost"],
+    })
+    del state["recent"][6:]
+    state["turn"] = None
+    state["turn_tokens"] = 0
+    state["turn_cost"] = 0.0
+
+
+def clock_of(at):
+    try:
+        moment = datetime.datetime.strptime(at[:19], "%Y-%m-%dT%H:%M:%S")
+        moment = moment.replace(tzinfo=datetime.timezone.utc)
+        return moment.astimezone(datetime.timezone(datetime.timedelta(hours=8))).strftime("%H:%M")
+    except ValueError:
+        return ""
+
+
+_last_push = [0.0]
+
+
+def push_throttled():
+    """用完一轮再推，1 秒内推过的先攒着。"""
+    if time.time() - _last_push[0] < 1:
+        return
+    _last_push[0] = time.time()
+    push()
+
+
+def switch_at():
+    """下一次换挡的时刻（北京时间）：今天的只写时分，明天写「明天」，再远才带日期。"""
+    tz = datetime.timezone(datetime.timedelta(hours=8))
+    now = datetime.datetime.now(tz)
+    at = now + datetime.timedelta(minutes=boundary(now.isoweekday() % 7, now.hour * 60 + now.minute))
+    days = (at.date() - now.date()).days
+    word = {0: "", 1: "明天 ", 2: "后天 "}.get(days, at.strftime("%m-%d "))
+    return word + at.strftime("%H:%M")
+
+
+def tr(zh, en, ja):
+    """给核心挑语言的三份写法。"""
+    return {"zh": zh, "en": en, "ja": ja}
+
+
+def push():
+    peak, minutes, weekday = peak_at(None)
+    left = boundary(weekday, minutes)
+    hours, minutes_left = left // 60, left % 60
+    items = [
+        {"label": tr("时段", "Window", "時間帯"),
+         "value": tr("峰段", "Peak", "ピーク") if peak else tr("谷段", "Off-peak", "オフピーク"),
+         "tone": "warn" if peak else "good"},
+        {"label": tr("换挡", "Switch", "切り替え"),
+         "value": tr(f"{hours}时{minutes_left:02d}分 · {switch_at()}",
+                     f"{hours}h {minutes_left:02d}m · {switch_at()}",
+                     f"{hours}時間{minutes_left:02d}分 · {switch_at()}")},
+        {"label": tr("本会话", "Session", "この会話"), "value": f"{human(state['tokens'])} tok"},
+        {"label": tr("花费", "Cost", "費用"), "value": money_word(state["cost"]),
+         "tone": "normal" if state["priced"] else "dim"},
+    ]
+    if state["recent"]:
+        last = state["recent"][0]
+        for i, r in enumerate(state["recent"][:2]):
+            name = tr("上一轮", "Last turn", "前のターン") if i == 0 else tr("上上轮", "Turn before", "前々のターン")
+            money = money_word(r["money"]) if r["money"] is not None else "-"
+            items.append({"label": name, "value": f"{human(r['tokens'])} tok · {money}"})
+    content = [{"type": "pairs", "items": items}]
+    send({
+        "jsonrpc": "2.0",
+        "id": "w",
+        "method": "widget.set",
+        "params": {"widget": WIDGET, "content": content},
+    })
+
+
+def switch_to(session, tokens=None, label=None):
+    """换一个会话：清掉累计，从第一条补起。同样的会话只刷新标题和 token。"""
+    if not session:
+        return
+    if session == state["session"]:
+        if label is not None:
+            state["label"] = label
+        if tokens is not None:
+            state["tokens"] = tokens
+        return
+    state["session"] = session
+    state["seq"] = 0
+    state["tokens"] = 0
+    state["cost"] = 0.0
+    state["priced"] = True
+    state["recent"] = []
+    state["turn"] = None
+    state["turn_tokens"] = 0
+    state["turn_cost"] = 0.0
+    state["label"] = label or session[:8]
+    if tokens is not None:
+        state["tokens"] = tokens
+    send({"jsonrpc": "2.0", "id": "ev", "method": "subscribe",
+          "params": {"stream": "events", "session": session, "after": 0}})
+    # 补历史要一会儿，先用核心记的总数垫上，补完再换成自己按峰谷算的
+    send({"jsonrpc": "2.0", "id": "uq", "method": "usage.query", "params": {"session": session}})
+
+
+def on_event(params):
+    event = params.get("event") or {}
+    seq = event.get("seq")
+    if isinstance(seq, int):
+        state["seq"] = max(state["seq"], seq)
+    kind = event.get("kind")
+    if kind == "turn.started":
+        finish_turn()
+        state["turn"] = event.get("turn")
+        state["turn_at"] = event.get("at") or ""
+        return
+    if kind == "turn.ended":
+        finish_turn()
+        push_throttled()
+        return
+    if kind != "model.called":
+        return
+    body = event.get("body") or {}
+    usage = body.get("usage")
+    if not usage:
+        return
+    # 一轮里可能有几次请求（工具、顾问），都算进这一轮
+    turn = event.get("turn")
+    if turn is not None and state["turn"] != turn:
+        finish_turn()
+        state["turn"] = turn
+        state["turn_at"] = event.get("at") or ""
+    tokens, money = cost_of(event.get("at"), body.get("model"), usage)
+    state["turn_tokens"] += tokens
+    if money is None:
+        state["priced"] = False
+    else:
+        state["turn_cost"] += money
+        state["cost"] += money
+    push_throttled()
+
+
+def on_sessions(params):
+    # 推来的是变化的那一项：谁的最新发言更晚就跟谁，AI 自己的回复不会把旧会话顶上来
+    entry = params.get("entry") or {}
+    spoken = entry.get("last_spoken") or entry.get("last_active") or ""
+    if entry.get("session") and spoken and spoken >= state["spoken"]:
+        state["spoken"] = spoken
+        title = entry.get("title") or entry.get("preview") or entry.get("session", "")[:8]
+        switch_to(entry.get("session"), entry.get("tokens"), title[:10])
+
+
+def refresh_session():
+    send({"jsonrpc": "2.0", "id": "list", "method": "session.list", "params": {"limit": 50}})
+
+
+def pick_viewed(sessions):
+    """正被头显示的会话里挑最近活跃的那个；一个都没有就算了。"""
+    viewed = [s for s in sessions if s.get("viewed")]
+    print("viewed:", [(s.get("session"), s.get("last_active")) for s in viewed], file=sys.stderr, flush=True)
+    if not viewed:
+        return
+    viewed.sort(key=lambda s: s.get("last_spoken") or s.get("last_active") or "", reverse=True)
+    best = viewed[0]
+    state["spoken"] = best.get("last_spoken") or best.get("last_active") or ""
+    title = best.get("title") or best.get("preview") or best.get("session", "")[:8]
+    switch_to(best.get("session"), best.get("tokens"), title[:10])
+
+
+def until_switch():
+    """距离下一个换挡点还有几秒（北京时间工作日 9、12、14、18 点）。"""
+    now = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=8)
+    minutes = now.hour * 60 + now.minute
+    weekday = now.isoweekday() % 7
+    left_minutes = boundary(weekday, minutes)
+    return max(30, left_minutes * 60 - now.second)
+
+
+def ticker():
+    last_fetch = 0.0
+    while True:
+        try:
+            if time.time() - last_fetch > FETCH_EVERY:
+                last_fetch = time.time()
+                fetch_prices()
+            if watched.is_set():
+                push()
+        except Exception as err:  # noqa: BLE001
+            print(f"tick: {err!r}", file=sys.stderr, flush=True)
+        # 只在换挡那一刻再算一次，中间不重复推
+        time.sleep(min(until_switch(), 3600))
+
+
+def serve():
+    send({
+        "jsonrpc": "2.0",
+        "id": "h1",
+        "method": "hello",
+        "params": {"protocol": [1, 1], "head": {"kind": "hello", "version": "0.1.0"}},
+    })
+    threading.Thread(target=ticker, daemon=True).start()
+    for line in sys.stdin:
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        method = message.get("method")
+        params = message.get("params") or {}
+        if method == "widget.watch":
+            watched.set()
+            request("subscribe", {"stream": "sessions"})
+            push()
+        elif method == "widget.unwatch":
+            watched.clear()
+        elif method == "event":
+            on_event(params)
+        elif method == "sessions.changed":
+            on_sessions(params)
+        elif message.get("id") == "uq":
+            if message.get("error"):
+                print("uq:", message["error"], file=sys.stderr, flush=True)
+            else:
+                rows = (message.get("result") or {}).get("rows") or []
+                if rows:
+                    got = rows[0].get("converted") or {}
+                    if got.get("currency") == "CNY" and got.get("amount") is not None:
+                        state["cost"] = float(got["amount"])
+                        push()
+        elif message.get("id") == "ev":
+            print("ev:", "error" if message.get("error") else "ok", message.get("error") or "", file=sys.stderr, flush=True)
+        elif message.get("id") == "list":
+            pick_viewed((message.get("result") or {}).get("sessions") or [])
+            push()
+        elif message.get("error") is not None:
+            print(f"{message.get('id')}: {message['error']}", file=sys.stderr, flush=True)
+        elif method == "resync":
+            stream = params.get("stream")
+            if stream == "events" and state["session"]:
+                send({"jsonrpc": "2.0", "id": "ev", "method": "subscribe",
+                      "params": {"stream": "events", "session": state["session"], "after": state["seq"]}})
+            elif stream == "sessions":
+                request("subscribe", {"stream": "sessions"})
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["serve"]:
+        serve()
+    else:
+        print("usage: peak-widget serve (started by the Miyu core)", file=sys.stderr)
+        sys.exit(2)
