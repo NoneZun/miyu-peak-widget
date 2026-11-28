@@ -20,6 +20,10 @@ PRICES = {
     "deepseek-v4-pro": {"peak": (9.0, 27.0, 0.30), "off": (4.5, 13.5, 0.15)},
 }
 URL = "https://api-docs.deepseek.com/zh-cn/quick_start/pricing"
+HOLIDAY = "https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/{year}.json"
+HOLIDAY_EVERY = 24 * 3600
+OFF_DAYS = set()
+WORK_DAYS = set()
 FETCH_EVERY = 6 * 3600
 
 watched = threading.Event()
@@ -57,6 +61,7 @@ def request(method, params):
 
 
 def boundary(weekday, minutes):
+    """旧的按星期算的剩余分钟，只在峰值判断里当估算用（节假日那条路走 next_switch）。"""
     if 1 <= weekday <= 5:
         for turn in (9 * 60, 12 * 60, 14 * 60, 18 * 60):
             if minutes < turn:
@@ -67,21 +72,76 @@ def boundary(weekday, minutes):
     return days * 1440 + 9 * 60 - minutes
 
 
-def peak_at(moment):
-    """一个时刻是不是高峰，顺便给出从现在到下一次换档还有多久（分钟）。"""
-    if moment is None:
-        moment = datetime.datetime.now(datetime.timezone.utc)
-    elif isinstance(moment, str):
+def fetch_holidays():
+    """抓今年和明年的法定节假日与调休（holiday-cn）：休假的日子算空闲，调休上班的周末算工作日。"""
+    import json as _json
+    import urllib.request
+
+    year = datetime.datetime.now().year
+    off, work = set(), set()
+    for y in (year, year + 1):
         try:
-            moment = datetime.datetime.strptime(moment[:19], "%Y-%m-%dT%H:%M:%S")
-            moment = moment.replace(tzinfo=datetime.timezone.utc)
-        except ValueError:
-            moment = datetime.datetime.now(datetime.timezone.utc)
-    local = moment.astimezone(datetime.timezone(datetime.timedelta(hours=8)))
+            req = urllib.request.Request(HOLIDAY.format(year=y), headers={"User-Agent": "miyu-peak-widget/1"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = _json.loads(resp.read().decode("utf-8", "replace"))
+        except Exception as err:  # noqa: BLE001
+            print(f"holiday {y}: {err!r}", file=sys.stderr, flush=True)
+            continue
+        for day in data.get("days") or []:
+            date = day.get("date")
+            if not date:
+                continue
+            (off if day.get("isOffDay") else work).add(date)
+    if off:
+        OFF_DAYS.clear()
+        OFF_DAYS.update(off)
+        WORK_DAYS.clear()
+        WORK_DAYS.update(work)
+        print(f"holidays: {len(off)} 天休假, {len(work)} 天调休", file=sys.stderr, flush=True)
+
+
+def is_workday(day):
+    key = day.isoformat()
+    if key in OFF_DAYS:
+        return False
+    if key in WORK_DAYS:
+        return True
+    return day.isoweekday() <= 5
+
+
+def is_peak(moment):
+    """这个时刻算不算高峰：工作日 9-12、14-18。"""
+    tz = datetime.timezone(datetime.timedelta(hours=8))
+    local = moment.astimezone(tz)
+    if not is_workday(local.date()):
+        return False
     minutes = local.hour * 60 + local.minute
-    weekday = (local.isoweekday()) % 7
-    peak = weekday in (1, 2, 3, 4, 5) and (9 * 60 <= minutes < 12 * 60 or 14 * 60 <= minutes < 18 * 60)
-    return peak, minutes, weekday
+    return 9 * 60 <= minutes < 12 * 60 or 14 * 60 <= minutes < 18 * 60
+
+
+def next_switch(now):
+    """下一次换挡的时刻：今天剩下的转折点，或者下一个工作日 9 点。"""
+    tz = datetime.timezone(datetime.timedelta(hours=8))
+    local = now.astimezone(tz)
+    for step in range(0, 8):
+        day = local.date() + datetime.timedelta(days=step)
+        if not is_workday(day):
+            continue
+        for hour in (9, 12, 14, 18):
+            at = datetime.datetime.combine(day, datetime.time(hour), tz)
+            if at > local:
+                return at
+    return local + datetime.timedelta(days=7)
+
+
+def parse_at(at):
+    """事件里的时刻（UTC 字符串）解析成 datetime；解析不出来是 None。"""
+    if not at:
+        return None
+    try:
+        return datetime.datetime.strptime(at[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None
 
 
 def rates_for(model):
@@ -102,7 +162,7 @@ def cost_of(at, model, usage):
     table = rates_for(model)
     if table is None:
         return tokens, None
-    peak, _, _ = peak_at(at)
+    peak = is_peak(parse_at(at) or datetime.datetime.now(datetime.timezone.utc))
     inp, out, cache = table["peak" if peak else "off"]
     money = (
         int(usage.get("uncached") or 0) * inp
@@ -219,7 +279,7 @@ def switch_at():
     """下一次换挡的时刻（北京时间）：今天的只写时分，明天写「明天」，再远才带日期。"""
     tz = datetime.timezone(datetime.timedelta(hours=8))
     now = datetime.datetime.now(tz)
-    at = now + datetime.timedelta(minutes=boundary(now.isoweekday() % 7, now.hour * 60 + now.minute))
+    at = next_switch(now)
     days = (at.date() - now.date()).days
     word = {0: "", 1: "明天 ", 2: "后天 "}.get(days, at.strftime("%m-%d "))
     return word + at.strftime("%H:%M")
@@ -231,8 +291,10 @@ def tr(zh, en, ja):
 
 
 def push():
-    peak, minutes, weekday = peak_at(None)
-    left = boundary(weekday, minutes)
+    tz = datetime.timezone(datetime.timedelta(hours=8))
+    now = datetime.datetime.now(tz)
+    peak = is_peak(now)
+    left = max(0, int((next_switch(now) - now).total_seconds() // 60))
     hours, minutes_left = left // 60, left % 60
     items = [
         {"label": tr("时段", "Window", "時間帯"),
@@ -354,21 +416,23 @@ def pick_viewed(sessions):
 
 
 def until_switch():
-    """距离下一个换挡点还有几秒（北京时间工作日 9、12、14、18 点）。"""
-    now = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=8)
-    minutes = now.hour * 60 + now.minute
-    weekday = now.isoweekday() % 7
-    left_minutes = boundary(weekday, minutes)
-    return max(30, left_minutes * 60 - now.second)
+    """距离下一个换挡点还有几秒。"""
+    tz = datetime.timezone(datetime.timedelta(hours=8))
+    now = datetime.datetime.now(tz)
+    return max(30, int((next_switch(now) - now).total_seconds()))
 
 
 def ticker():
     last_fetch = 0.0
+    last_holiday = 0.0
     while True:
         try:
             if time.time() - last_fetch > FETCH_EVERY:
                 last_fetch = time.time()
                 fetch_prices()
+            if time.time() - last_holiday > HOLIDAY_EVERY:
+                last_holiday = time.time()
+                fetch_holidays()
             if watched.is_set():
                 push()
         except Exception as err:  # noqa: BLE001
