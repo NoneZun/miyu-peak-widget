@@ -42,6 +42,9 @@ state = {
     "turn_cost": 0.0,
     "turn_at": "",
     "spoken": "",
+    "talk": {},
+    "balance": None,
+    "quota_at": 0.0,
 }
 # 最近列几轮（设置 peak-widget.recent；握手给一次，改了会推）
 RECENT = [2]
@@ -260,6 +263,7 @@ def finish_turn():
         "at": state["turn_at"],
         "tokens": state["turn_tokens"],
         "money": state["turn_cost"],
+        "label": state["talk"].pop(state["turn"], ""),
     })
     del state["recent"][6:]
     state["turn"] = None
@@ -319,6 +323,7 @@ def push():
     left = max(0, int((next_switch(now) - now).total_seconds() // 60))
     hours, minutes_left = left // 60, left % 60
     days, hhmm, date = switch_at()
+    refresh_quota()
     items = [
         {"label": tr("时段", "Window", "時間帯"),
          "value": tr("峰段", "Peak", "ピーク") if peak else tr("谷段", "Off-peak", "オフピーク"),
@@ -328,6 +333,8 @@ def push():
              f"{hours}时{minutes_left:02d}分 · {day_word(days, hhmm, date, 'zh')}",
              f"{hours}h {minutes_left:02d}m · {day_word(days, hhmm, date, 'en')}",
              f"{hours}時間{minutes_left:02d}分 · {day_word(days, hhmm, date, 'ja')}")},
+        *([{"label": tr("余额", "Balance", "残高"),
+            "value": f"¥{state['balance']}"}] if state["balance"] else []),
         {"label": tr("本会话", "Session", "この会話"),
          "value": f"{human(state['tokens'])} tok · {money_word(state['cost'])}",
          "tone": "normal" if state["priced"] else "dim"},
@@ -335,12 +342,8 @@ def push():
     if state["recent"]:
         last = state["recent"][0]
         for i, r in enumerate(state["recent"][:RECENT[0]]):
-            if i == 0:
-                name = tr("上一轮", "Last turn", "前のターン")
-            elif i == 1:
-                name = tr("上上轮", "Turn before", "前々のターン")
-            else:
-                name = clock_of(r["at"]) or f"#{i + 1}"
+            # 标签用那一轮人说的第一句，认得出是哪次对话；没有的用时间
+            name = r.get("label") or clock_of(r["at"]) or f"#{i + 1}"
             money = money_word(r["money"]) if r["money"] is not None else "-"
             items.append({"label": name, "value": f"{human(r['tokens'])} tok · {money}"})
     content = [{"type": "pairs", "items": items}]
@@ -350,6 +353,15 @@ def push():
         "method": "widget.set",
         "params": {"widget": WIDGET, "content": content},
     })
+
+
+def refresh_quota():
+    """问核心要一次供应商余额（DeepSeek 官方才有）；一分钟内不重复问。"""
+    if not state["session"] or time.time() - state["quota_at"] < 60:
+        return
+    state["quota_at"] = time.time()
+    send({"jsonrpc": "2.0", "id": "q", "method": "session.quota",
+          "params": {"session": state["session"]}})
 
 
 def switch_to(session, tokens=None, label=None):
@@ -368,6 +380,7 @@ def switch_to(session, tokens=None, label=None):
     state["cost"] = 0.0
     state["priced"] = True
     state["recent"] = []
+    state["talk"] = {}
     state["turn"] = None
     state["turn_tokens"] = 0
     state["turn_cost"] = 0.0
@@ -386,7 +399,20 @@ def on_event(params):
     if isinstance(seq, int):
         state["seq"] = max(state["seq"], seq)
     kind = event.get("kind")
-    if kind == "turn.started":
+    if kind == "message.user":
+        turn = event.get("turn")
+        body = event.get("body") or {}
+        said = ""
+        for block in body.get("blocks") or []:
+            if block.get("type") == "text" and block.get("text"):
+                said = " ".join(str(block["text"]).split())
+                break
+        if turn is not None and said:
+            state["talk"][turn] = said[:14]
+            if len(state["talk"]) > 40:
+                for key in list(state["talk"])[:10]:
+                    state["talk"].pop(key, None)
+        return
         finish_turn()
         state["turn"] = event.get("turn")
         state["turn_at"] = event.get("at") or ""
@@ -498,6 +524,18 @@ def serve():
             on_event(params)
         elif method == "sessions.changed":
             on_sessions(params)
+        elif message.get("id") == "q":
+            result = message.get("result") or {}
+            items = ((result.get("balance") or {}).get("items") or [])
+            money = next((i for i in items if i.get("currency") == "CNY"), items[0] if items else None)
+            state["balance"] = money.get("total") if money else None
+            push()
+        elif message.get("id") == "q":
+            result = message.get("result") or {}
+            items = ((result.get("balance") or {}).get("items") or [])
+            money = next((i for i in items if i.get("currency") == "CNY"), items[0] if items else None)
+            state["balance"] = money.get("total") if money else None
+            push()
         elif message.get("id") == "uq":
             if message.get("error"):
                 print("uq:", message["error"], file=sys.stderr, flush=True)
