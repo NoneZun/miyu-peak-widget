@@ -1,20 +1,20 @@
-# Peak hours
+# Cost table
 
 > The code was written by AI; the requirements and the verification are Zun's.
 
-A Miyu widget: shows whether DeepSeek is in the peak or off-peak window, when the next switch is, and **how many tokens this session used and what it cost**.
+A Miyu widget: shows whether DeepSeek is in the peak or off-peak window, when the next switch is, the account balance, and **how many tokens this session used and what it cost**.
 
 English | [简体中文](README.md)
 
 The cost is not read back from what the core recorded — it is worked out from each request's own timestamp at whichever rate applied then. So the number stays right even when the core prices everything at a single rate.
 
 ```
-Window  Off-peak
-Switch  3h 14m · tomorrow 09:00
-Session 83.3M tok
-Cost    ¥2.44
-Last turn  422.6k tok · ¥0.0110
-Turn before  421.5k tok · ¥0.0113
+Window   Off-peak
+Switch   3h 14m · tomorrow 09:00
+Balance  ¥48.26
+Session  83.3M tok · ¥2.44
+check this file   422.6k tok · ¥0.0110
+then that one     421.5k tok · ¥0.0113
 ```
 
 ## Why this exists
