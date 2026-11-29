@@ -299,6 +299,14 @@ def switch_at():
     return (at.date() - now.date()).days, at.strftime("%H:%M"), at.strftime("%m-%d")
 
 
+def _window_and_balance(peak):
+    """时段和余额写在一格：谷段 · ¥48.26。"""
+    word = tr("峰段", "Peak", "ピーク") if peak else tr("谷段", "Off-peak", "オフピーク")
+    if not state["balance"]:
+        return word
+    return {lang: f"{word[lang]} · ¥{state['balance']}" for lang in ("zh", "en", "ja")}
+
+
 def day_word(days, hhmm, date, lang):
     """换挡那一刻怎么说：今天只有时分，明天、后天带个词，再远带日期。"""
     if days == 0:
@@ -326,15 +334,13 @@ def push():
     refresh_quota()
     items = [
         {"label": tr("时段", "Window", "時間帯"),
-         "value": tr("峰段", "Peak", "ピーク") if peak else tr("谷段", "Off-peak", "オフピーク"),
+         "value": _window_and_balance(peak),
          "tone": "warn" if peak else "good"},
         {"label": tr("换挡", "Switch", "切り替え"),
          "value": tr(
              f"{hours}时{minutes_left:02d}分 · {day_word(days, hhmm, date, 'zh')}",
              f"{hours}h {minutes_left:02d}m · {day_word(days, hhmm, date, 'en')}",
              f"{hours}時間{minutes_left:02d}分 · {day_word(days, hhmm, date, 'ja')}")},
-        *([{"label": tr("余额", "Balance", "残高"),
-            "value": f"¥{state['balance']}"}] if state["balance"] else []),
         {"label": tr("本会话", "Session", "この会話"),
          "value": f"{human(state['tokens'])} tok · {money_word(state['cost'])}",
          "tone": "normal" if state["priced"] else "dim"},

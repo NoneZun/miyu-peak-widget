@@ -1,6 +1,6 @@
 [package]
 protocol = [1, 1]
-version = "0.4.1"
+version = "0.4.2"
 name = { en = "Cost table", zh = "费用表", ja = "費用表" }
 summary = { en = "Peak/off-peak window, the next switch, the balance, and this session's tokens and cost worked out at the peak or off-peak rate.", zh = "峰谷时段、下次换挡、余额，以及本会话的 token 和按峰谷算出来的花费。", ja = "ピーク/オフピーク、次の切り替え、残高、この会話のトークン数と峰谷で計算した費用。" }
 

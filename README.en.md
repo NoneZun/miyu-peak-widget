@@ -9,9 +9,8 @@ English | [简体中文](README.md)
 The cost is not read back from what the core recorded — it is worked out from each request's own timestamp at whichever rate applied then. So the number stays right even when the core prices everything at a single rate.
 
 ```
-Window   Off-peak
+Window   Off-peak · ¥48.26
 Switch   3h 14m · tomorrow 09:00
-Balance  ¥48.26
 Session  83.3M tok · ¥2.44
 check this file   422.6k tok · ¥0.0110
 then that one     421.5k tok · ¥0.0113
@@ -32,6 +31,8 @@ dsh has community plugins that do this; Miyu did not. Hence this widget: it mult
 - The time left until the switch is computed once when you open a session, then the widget sleeps until the switch itself — no polling.
 
 ## Settings
+
+- **Window and balance** share one line: peak or off-peak, then the balance (DeepSeek's own API only).
 
 - **Recent turns** (`recent`, integer 0–10, default 2): how many turns to list with their cost; 0 hides them. From the third one on, the label is the time it ran.
 
