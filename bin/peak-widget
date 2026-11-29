@@ -450,13 +450,14 @@ def on_event(params):
 
 
 def on_sessions(params):
-    # 推来的是变化的那一项：谁的最新发言更晚就跟谁，AI 自己的回复不会把旧会话顶上来
+    """核心会推会话列表里变化的那一项。哪一项变成「有人在看」，就切到哪一项。"""
     entry = params.get("entry") or {}
-    spoken = entry.get("last_spoken") or entry.get("last_active") or ""
-    if entry.get("session") and spoken and spoken >= state["spoken"]:
-        state["spoken"] = spoken
+    if entry.get("removed") or not entry.get("viewed"):
+        return
+    if entry.get("session"):
         title = entry.get("title") or entry.get("preview") or entry.get("session", "")[:8]
         switch_to(entry.get("session"), entry.get("tokens"), title[:10])
+        push()
 
 
 def refresh_session():
@@ -495,11 +496,12 @@ def ticker():
                 last_holiday = time.time()
                 fetch_holidays()
             if watched.is_set():
+                # 换会话不产生事件，只能隔一会儿问一次「人在看哪个」
+                refresh_session()
                 push()
         except Exception as err:  # noqa: BLE001
             print(f"tick: {err!r}", file=sys.stderr, flush=True)
-        # 只在换挡那一刻再算一次，中间不重复推
-        time.sleep(min(until_switch(), 3600))
+        time.sleep(EVERY)
 
 
 def serve():
