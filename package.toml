@@ -1,6 +1,6 @@
 [package]
 protocol = [1, 1]
-version = "0.2.2"
+version = "0.3.0"
 name = { en = "Peak hours", zh = "峰谷时段", ja = "ピーク時間帯" }
 summary = { en = "DeepSeek peak/off-peak window, the next switch, and this session's tokens and cost worked out at the peak or off-peak rate.", zh = "DeepSeek 峰谷时段、下次换挡，以及本会话的 token 和按峰谷算出来的花费。", ja = "DeepSeek のピーク/オフピーク时段、次の切り替え、この会話のトークン数と峰谷で計算した費用。" }
 
@@ -18,3 +18,11 @@ about = { en = "Peak hours widget", zh = "峰谷时段挂件", ja = "ピーク�
 id = "peak"
 place = "sidebar"
 title = { en = "Peak hours", zh = "峰谷时段", ja = "ピーク時間帯" }
+
+[settings.recent]
+type = "int"
+min = 0
+max = 10
+default = 2
+applies = "now"
+name = { en = "How many recent turns to list (0 hides them)", zh = "列出最近几轮（0 是不列）", ja = "直近何ターンを並べるか（0 は出さない）" }

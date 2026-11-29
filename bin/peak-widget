@@ -43,6 +43,18 @@ state = {
     "turn_at": "",
     "spoken": "",
 }
+# 最近列几轮（设置 peak-widget.recent；握手给一次，改了会推）
+RECENT = [2]
+
+
+def apply_config(keys):
+    raw = keys.get("peak-widget.recent")
+    if raw is None:
+        return
+    try:
+        RECENT[0] = max(0, min(10, int(raw)))
+    except (TypeError, ValueError):
+        pass
 
 
 def send(message):
@@ -316,14 +328,19 @@ def push():
              f"{hours}时{minutes_left:02d}分 · {day_word(days, hhmm, date, 'zh')}",
              f"{hours}h {minutes_left:02d}m · {day_word(days, hhmm, date, 'en')}",
              f"{hours}時間{minutes_left:02d}分 · {day_word(days, hhmm, date, 'ja')}")},
-        {"label": tr("本会话", "Session", "この会話"), "value": f"{human(state['tokens'])} tok"},
-        {"label": tr("花费", "Cost", "費用"), "value": money_word(state["cost"]),
+        {"label": tr("本会话", "Session", "この会話"),
+         "value": f"{human(state['tokens'])} tok · {money_word(state['cost'])}",
          "tone": "normal" if state["priced"] else "dim"},
     ]
     if state["recent"]:
         last = state["recent"][0]
-        for i, r in enumerate(state["recent"][:2]):
-            name = tr("上一轮", "Last turn", "前のターン") if i == 0 else tr("上上轮", "Turn before", "前々のターン")
+        for i, r in enumerate(state["recent"][:RECENT[0]]):
+            if i == 0:
+                name = tr("上一轮", "Last turn", "前のターン")
+            elif i == 1:
+                name = tr("上上轮", "Turn before", "前々のターン")
+            else:
+                name = clock_of(r["at"]) or f"#{i + 1}"
             money = money_word(r["money"]) if r["money"] is not None else "-"
             items.append({"label": name, "value": f"{human(r['tokens'])} tok · {money}"})
     content = [{"type": "pairs", "items": items}]
@@ -468,7 +485,10 @@ def serve():
             continue
         method = message.get("method")
         params = message.get("params") or {}
-        if method == "widget.watch":
+        if method == "extension.config":
+            apply_config(params.get("keys") or {})
+            push()
+        elif method == "widget.watch":
             watched.set()
             request("subscribe", {"stream": "sessions"})
             push()
@@ -488,6 +508,8 @@ def serve():
                     if got.get("currency") == "CNY" and got.get("amount") is not None:
                         state["cost"] = float(got["amount"])
                         push()
+        elif message.get("id") == "h1":
+            apply_config((message.get("result") or {}).get("config") or {})
         elif message.get("id") == "ev":
             print("ev:", "error" if message.get("error") else "ok", message.get("error") or "", file=sys.stderr, flush=True)
         elif message.get("id") == "list":

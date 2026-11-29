@@ -31,6 +31,10 @@ dsh has community plugins that do this; Miyu did not. Hence this widget: it mult
 - The price table is fetched from the [official DeepSeek pricing page](https://api-docs.deepseek.com/zh-cn/quick_start/pricing) every six hours; if the fetch fails the last known prices stay, with a built-in set as fallback.
 - The time left until the switch is computed once when you open a session, then the widget sleeps until the switch itself — no polling.
 
+## Settings
+
+- **Recent turns** (`recent`, integer 0–10, default 2): how many turns to list with their cost; 0 hides them. From the third one on, the label is the time it ran.
+
 ## Install
 
 ```sh
